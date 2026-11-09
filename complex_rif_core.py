@@ -118,3 +118,4 @@ class ComplexRIFManifold(nn.Module):
         k_recon = torch.sum(self.K_state * inv_phasor, dim=2).real / self.bands
         v_recon = torch.sum(self.V_state * inv_phasor, dim=2).real / self.bands
         return k_recon, v_recon
+
