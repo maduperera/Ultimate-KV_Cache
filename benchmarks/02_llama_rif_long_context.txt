@@ -1,0 +1,28 @@
+/Users/madusha/opt/anaconda3/lib/python3.9/site-packages/pandas/core/computation/expressions.py:21: UserWarning: Pandas requires version '2.8.4' or newer of 'numexpr' (version '2.7.3' currently installed).
+  from pandas.core.computation.check import NUMEXPR_INSTALLED
+/Users/madusha/opt/anaconda3/lib/python3.9/site-packages/pandas/core/arrays/masked.py:61: UserWarning: Pandas requires version '1.3.6' or newer of 'bottleneck' (version '1.3.2' currently installed).
+  from pandas.core import (
+===================================================================================================================
+⚡ BENCHMARK 1: FFT-ACCELERATED PHASE MANIFOLD O(B log B) VS. CHUNKED EINSUM LOOP O(T * B)
+===================================================================================================================
+[*] Exact Softmax GT vs. Kalpana-RIF v2 (FFT) at T=B=2048:
+    • MSE Error         : 0.0000000000
+    • Cosine Similarity : 0.99999988
+
+Context Length (T)   | v1 Chunked Loop Latency    | v2 FFT O(1) Step Latency   | Speedup     
+-------------------------------------------------------------------------------------------------------------------
+2048                 |              28.81 ms     |               2.40 ms     |     12.0x
+8192                 |             121.47 ms     |               1.99 ms     |     61.0x
+32768                |             680.20 ms     |               1.72 ms     |    394.9x
+131072               |            3997.29 ms     |               1.65 ms     |   2418.4x
+===================================================================================================================
+
+===================================================================================================================
+🦙 BENCHMARK 2: LONG-CONTEXT (T >> B) NEEDLE-IN-A-HAYSTACK IN PRETRAINED LLAMA (400% OVER-CAPACITY)
+===================================================================================================================
+[*] Total Context Length (T) : 605 tokens
+[*] RIF Manifold Bands (B)   : 128 bands (472.7% manifold saturation)
+
+[1] Standard Llama KV Cache (T=605 tokens stored) : '9184-ZEPHYR'
+[2] Kalpana-RIF v2 (B=128 bands, 512 KB/layer)    : '9184-ZEPHYR'
+===================================================================================================================
