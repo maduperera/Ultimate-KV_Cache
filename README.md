@@ -6,6 +6,31 @@ By combining **Unitary Phase Modulation** ($\lvert e^{i\omega_b t}\rvert = 1$), 
 
 ---
 
+## Plain-English Overview: Core Concepts
+
+### 1. Is the "Spectral Manifold" Another Name for RIF?
+
+They are closely related, but they refer to two different layers of the system:
+
+* **RIF (Resonant Interference Field):** This is the **algorithmic framework and mathematical operation**. It is the method of using unitary phase rotations ($e^{i\omega_b t}$) to encode and superpose token histories into frequency bands.
+* **The Spectral Manifold:** This is the **geometric structure and data container** created by RIF. It is the actual array of complex-valued frequency states ($\Psi_b$) resident in memory.
+
+Think of RIF as the engine and the spectral manifold as the physical engine block where all those phase waves intersect and live.
+
+### 2. What Is a Multiscale Pyramid (Nested RIF)?
+
+As we discovered when pushing past the Nyquist limit ($T > B$), cramming thousands of tokens into a single flat manifold causes phase cross-talk noise ($\sqrt{T / B}$). A **multiscale pyramid** solves this by structuring memory like a temporal wavelet transform or an image pyramid, breaking history into cascading resolution tiers:
+
+* **Tier 1 (High-Resolution Base):** Preserves the immediate local window at full individual token precision. Every recent token gets its own distinct, non-aliased frequency slot.
+* **Tier 2 (Mid-Resolution Block Summary):** As tokens age, they are grouped into blocks (e.g., averaging 16 tokens into a single macro-slot) and shifted into a broader spectral band.
+* **Tier 3 (Deep-History Macro-Manifold):** Ancient context (e.g., tokens 50k to 256k+) is compressed into higher-level wave summaries, preserving global semantic vectors without individual token cross-talk corruption.
+
+### 3. Why It Matters for Routing
+
+Because pooling tokens together to build this pyramid blurs the exponential softmax peaks (capping direct token retrieval cosine at `~0.65`), it is too lossy to act as the final text generator on its own. However, that exact resolution pyramid provides a **crisp, low-footprint routing signature** on the GPU—allowing the model to instantly locate *which* historical block in CPU RAM contains the exact information it needs, promote only those top blocks into active attention, and recover **>90%–98.8% fidelity**.
+
+---
+
 ## 1. System Architecture Diagram
 
 ```mermaid
