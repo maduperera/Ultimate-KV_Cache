@@ -1,8 +1,8 @@
 # Kalpana-RIF: Unitary Phase-Rotation & Hierarchical Multi-Scale Spectral Manifold (Nested RIF)
 
-**Kalpana-RIF** replaces the linearly growing $\mathcal{O}(T)$ GPU KV cache in Transformer LLMs with a constant-space ($\mathcal{O}(1)$) **Hierarchical Multi-Scale Resonant Interference Field (Nested RIF)**.
+**Kalpana-RIF** replaces the linearly growing $\mathcal{O}(T)$ GPU KV cache in Transformer LLMs with a constant-space $\mathcal{O}(1)$ **Hierarchical Multi-Scale Resonant Interference Field (Nested RIF)**.
 
-By combining **Unitary Phase Modulation** ($|e^{i\omega_b t}| = 1$), **Conjugate Phase Demodulation** (`irfft`), **Hermitian Half-Spectrum INT8 Quantization**, and a **3-Tier Multi-Scale Spectral Pyramid** that enforces $T_{\text{effective}} \le B_{\text{eff}}$ within every tier, Kalpana-RIF eliminates modulo-$B$ phase cross-talk while maintaining a fixed **~256.4 MB (`0.25 GB`)** active GPU spectral footprint across all 32 layers of `Meta-Llama-3-8B-Instruct`.
+By combining **Unitary Phase Modulation** ($\lvert e^{i\omega_b t}\rvert = 1$), **Conjugate Phase Demodulation** (`irfft`), **Hermitian Half-Spectrum INT8 Quantization**, and a **3-Tier Multi-Scale Spectral Pyramid** that enforces $T_{\text{effective}} \le B_{\text{eff}}$ within every tier, Kalpana-RIF eliminates modulo-B phase cross-talk while maintaining a fixed **~256.4 MB (`0.25 GB`)** active GPU spectral footprint across all 32 layers of `Meta-Llama-3-8B-Instruct`.
 
 ---
 
@@ -10,7 +10,7 @@ By combining **Unitary Phase Modulation** ($|e^{i\omega_b t}| = 1$), **Conjugate
 
 ```mermaid
 flowchart TD
-    subgraph Stream["Incoming Token Stream (K_t, V_t in R^d)"]
+    subgraph Stream["Incoming Token Stream (K_t, V_t)"]
         Tok["Real-Valued Token Activations K_t, V_t<br/>(With RoPE Position Encoding)"]
     end
 
@@ -50,15 +50,15 @@ flowchart TD
 
 ### 2.1 Unitary Phase Modulation (Zero Temporal Decay)
 
-For a real-valued key or value stream $x_t \in \mathbb{R}^d$ at discrete step $t \in \{0, 1, \dots, T-1\}$, Kalpana-RIF encodes each step into $B$ orthogonal harmonic frequency bands:
+For a real-valued key or value stream $x_t \in \mathbb{R}^d$ at discrete step $t \in \lbrace 0, 1, \dots, T-1 \rbrace$, Kalpana-RIF encodes each step into $B$ orthogonal harmonic frequency bands:
 
-$$\omega_b = \frac{2\pi b}{B}, \qquad b \in \{0, 1, \dots, B-1\}$$
+$$\omega_b = \frac{2\pi b}{B}, \qquad b \in \lbrace 0, 1, \dots, B-1 \rbrace$$
 
 Each incoming vector is modulated by a complex phasor on the unit circle and accumulated into the complex state $\Psi_b \in \mathbb{C}^d$:
 
-$$\Psi_b(T) = \sum_{t=0}^{T-1} x_t \, e^{i \omega_b t}, \qquad \left|e^{i \omega_b t}\right| = \sqrt{\cos^2(\omega_b t) + \sin^2(\omega_b t)} \equiv 1$$
+$$\Psi_b(T) = \sum_{t=0}^{T-1} x_t e^{i \omega_b t}, \qquad \lvert e^{i \omega_b t} \rvert = \sqrt{\cos^2(\omega_b t) + \sin^2(\omega_b t)} \equiv 1$$
 
-Unlike State Space Models (SSMs / Mamba) whose recurrent eigenvalues lie strictly inside the unit circle ($|\lambda| < 1$, causing exponential historical decay $\lambda^{T-t} \to 0$), unitary phase rotation preserves the exact $\ell_2$ norm of every historical token indefinitely.
+Unlike State Space Models (SSMs / Mamba) whose recurrent eigenvalues lie strictly inside the unit circle ($\lvert \lambda \rvert < 1$, causing exponential historical decay $\lambda^{T-t} \to 0$), unitary phase rotation preserves the exact $\ell_2$ norm of every historical token indefinitely.
 
 ---
 
@@ -66,9 +66,9 @@ Unlike State Space Models (SSMs / Mamba) whose recurrent eigenvalues lie strictl
 
 To retrieve the state at step $\tau$, the manifold multiplies $\Psi_b(T)$ by the **complex conjugate phasor** $e^{-i \omega_b \tau}$ and averages across all $B$ bands:
 
-$$\hat{x}_\tau = \frac{1}{B} \operatorname{Re} \left( \sum_{b=0}^{B-1} \Psi_b(T) \, e^{-i \omega_b \tau} \right) = x_\tau + \sum_{t \neq \tau} x_t \left( \frac{1}{B} \sum_{b=0}^{B-1} e^{i \omega_b (t - \tau)} \right)$$
+$$\hat{x}_\tau = \frac{1}{B} \mathrm{Re} \left( \sum_{b=0}^{B-1} \Psi_b(T) e^{-i \omega_b \tau} \right) = x_\tau + \sum_{t \neq \tau} x_t \left( \frac{1}{B} \sum_{b=0}^{B-1} e^{i \omega_b (t - \tau)} \right)$$
 
-Because $\omega_b = \frac{2\pi b}{B}$, the conjugate sum across all positions $\tau \in \{0, \dots, B-1\}$ is identically the 1D Discrete Fourier Transform, enabling instantaneous vectorized reconstruction in $\mathcal{O}(B \log B)$ time via `torch.fft.fft` / `torch.fft.irfft`.
+Because $\omega_b = \frac{2\pi b}{B}$, the conjugate sum across all positions $\tau \in \lbrace 0, \dots, B-1 \rbrace$ is identically the 1D Discrete Fourier Transform, enabling instantaneous vectorized reconstruction in $\mathcal{O}(B \log B)$ time via `torch.fft.fft` and `torch.fft.irfft`.
 
 ---
 
@@ -76,7 +76,7 @@ Because $\omega_b = \frac{2\pi b}{B}$, the conjugate sum across all positions $\
 
 Because the input activations $K_t, V_t \in \mathbb{R}^d$ are strictly real-valued, their complex Fourier state satisfies **Hermitian conjugate symmetry**:
 
-$$\Psi_{B - b} = \Psi_b^* \qquad \forall b \in \left\{1, \dots, \frac{B}{2} - 1\right\}$$
+$$\Psi_{B - b} = \Psi_b^* \qquad \forall b \in \lbrace 1, \dots, \frac{B}{2} - 1 \rbrace$$
 
 Instead of storing all $B_{\text{eff}}$ complex bands, [`HermitianINT8RIFBank`](complex_rif_core.py) stores only the non-redundant half-spectrum:
 
@@ -84,13 +84,13 @@ $$B_{\text{stored}} = \frac{B_{\text{eff}}}{2} + 1$$
 
 Furthermore, because the DC band ($b=0$) carries substantially higher amplitude than high-frequency AC bands, each band $b$ is quantized independently across the head dimension $D$ into symmetric INT8 (`1 byte real + 1 byte imag = 2 bytes/complex value`):
 
-$$s_b = \frac{\max_{d} \left( |\operatorname{Re}(\Psi_{b,d})|,\, |\operatorname{Im}(\Psi_{b,d})| \right)}{127}, \qquad \hat{\Psi}_b = \operatorname{round}\!\left(\frac{\Psi_b}{s_b}\right) \cdot s_b$$
+$$s_b = \frac{\max_{d} \left( \lvert \mathrm{Re}(\Psi_{b,d}) \rvert, \lvert \mathrm{Im}(\Psi_{b,d}) \rvert \right)}{127}, \qquad \hat{\Psi}_b = \mathrm{round}\left(\frac{\Psi_b}{s_b}\right) \cdot s_b$$
 
 This reduces memory by **8×** for a given effective capacity $B_{\text{eff}}$ (2× from Hermitian symmetry and 4× from per-band INT8 vs. `complex64`) while preserving `0.9999` cosine similarity inside the orthogonal regime.
 
 ---
 
-### 2.4 Why a Flat Manifold Hits the $\sqrt{T/B}$ Cross-Talk Wall
+### 2.4 Why a Flat Manifold Hits the $\sqrt{T / B}$ Cross-Talk Wall
 
 In a single flat manifold of capacity $B_{\text{eff}}$:
 * **When $T \le B_{\text{eff}}$:** By Discrete Fourier Orthogonality, $\frac{1}{B_{\text{eff}}} \sum_{b=0}^{B_{\text{eff}}-1} e^{i\omega_b(t-\tau)} = \delta_{t,\tau}$. Cross-talk is identically zero (`100%` fidelity).
@@ -104,25 +104,25 @@ To eliminate $\sqrt{T / B_{\text{eff}}}$ cross-talk without growing the GPU stat
 
 | Tier | Temporal Horizon | Resolution / Stride | Effective Slots ($T_{\text{eff}} \le B_{\text{eff}}$) | Stored Hermitian INT8 Bands |
 | :--- | :--- | :--- | :--- | :--- |
-| **Tier 1 (Short-Term & Sinks)** | First $64$ sinks + Last $960$ tokens | $1:1$ Exact Token Resolution | $1,024 \le 1,024$ | **513 Bands** |
-| **Tier 2 (Mid-History)** | Preceding $15,360$ tokens | $16$-Token Block Summaries | $960 \le 1,024$ | **513 Bands** |
-| **Tier 3 (Deep-History)** | Preceding $245,760$ tokens | $128$-Token Macro-Block Summaries | $1,920 \le 2,048$ | **1,025 Bands** |
-| **Total GPU Manifold** | **Up to $262,144$ Tokens** | **Multi-Scale Pyramid** | **Zero Modulo-$B$ Aliasing** | **2,051 Bands / Layer (`256.4 MB` / 32 Layers)** |
+| **Tier 1 (Short-Term & Sinks)** | First 64 sinks + Last 960 tokens | 1:1 Exact Token Resolution | $1,024 \le 1,024$ | **513 Bands** |
+| **Tier 2 (Mid-History)** | Preceding 15,360 tokens | 16-Token Block Summaries | $960 \le 1,024$ | **513 Bands** |
+| **Tier 3 (Deep-History)** | Preceding 245,760 tokens | 128-Token Macro-Block Summaries | $1,920 \le 2,048$ | **1,025 Bands** |
+| **Total GPU Manifold** | **Up to 262,144 Tokens** | **Multi-Scale Pyramid** | **Zero Modulo-B Aliasing** | **2,051 Bands / Layer (`256.4 MB` / 32 Layers)** |
 
 #### Two-Stage Multi-Scale Attention Readout
 1. **Coarse Spectral Background + Log-Mass Preservation:**
    Unselected historical blocks remain as demodulated Tier 2 and Tier 3 spectral block summaries weighted in log-softmax space by $\log(S_{\text{tier}})$ ($\log 16$ for Tier 2, $\log 128$ for Tier 3) so the attention partition function $\sum_t e^{q \cdot k_t / \sqrt{d}}$ remains properly normalized.
-2. **Sparse Top-$k$ Block Promotion (Solving Intra-Block Blurring):**
-   Because averaging $16$ or $128$ tokens blurs sharp single-token needle spikes inside $\operatorname{softmax}(QK^\top / \sqrt{d})$, the query scores the demodulated Tier 2 and Tier 3 spectral signatures to identify the **Top-$k$ historical blocks** and promotes only those winning blocks from host memory into exact token-level attention alongside Tier 1.
+2. **Sparse Top-k Block Promotion (Solving Intra-Block Blurring):**
+   Because averaging 16 or 128 tokens blurs sharp single-token needle spikes inside $\mathrm{softmax}(QK^\top / \sqrt{d})$, the query scores the demodulated Tier 2 and Tier 3 spectral signatures to identify the **Top-k historical blocks** and promotes only those winning blocks from host memory into exact token-level attention alongside Tier 1.
 
 ---
 
 ## 3. Verified Empirical Benchmarks (`Meta-Llama-3-8B-Instruct`)
 
-Executed via [`benchmark_nested_rif.py`](benchmark_nested_rif.py) on real `Meta-Llama-3-8B-Instruct` activations ($32$ layers, $8$ KV heads, $D=128$, RoPE $\theta = 500,000$):
+Executed via [`benchmark_nested_rif.py`](benchmark_nested_rif.py) on real `Meta-Llama-3-8B-Instruct` activations (32 layers, 8 KV heads, $D=128$, RoPE $\theta = 500,000$):
 
 ### 3.1 Unitary Phase-Rotation & Conjugate Readout Audit
-* **500,000-Step Unitary Modulus Drift ($\max_t ||e^{i\omega_b t}| - 1|$):** `1.19e-07` (strict IEEE-754 `float32` epsilon; zero amplitude decay).
+* **500,000-Step Unitary Modulus Drift ($\max_t \lvert \lvert e^{i\omega_b t}\rvert - 1 \rvert$):** `1.19e-07` (strict IEEE-754 `float32` epsilon; zero amplitude decay).
 * **Single-Token Conjugate Demodulation Cosine ($T \le B$):** `1.000000`
 * **$\mathcal{O}(B \log B)$ FFT Sequence Readout Cosine ($T \le B$):** `1.000000`
 * **Full 32-Layer `Meta-Llama-3-8B-Instruct` Passkey Verification ($T \le B_{\text{eff}}$):** `100%` token-for-token match (`' 7492-OMEGA<|eot_id|>'`, final 128k-vocab logit relative $\ell_2$ error `5.94e-6`).
@@ -133,10 +133,10 @@ All three RIF variants below use the same **~256.4 MB (`0.25 GB`)** active GPU s
 
 | Context Length ($T$) | Architecture (`~256.4 MB` Active GPU Spectral State Across 32 Layers) | Standard FP16 KV Cache | GPU VRAM Savings | Attention-Output Cosine |
 | :--- | :--- | :--- | :--- | :--- |
-| **65,536 (64k)** | 1. Flat RIF (`2,049` bands, modulo-$B$ aliasing $T > 4,096$) | 8.00 GB | 96.8% | `0.6456` |
+| **65,536 (64k)** | 1. Flat RIF (2,049 bands, modulo-B aliasing $T > 4,096$) | 8.00 GB | 96.8% | `0.6456` |
 | **65,536 (64k)** | 2. Nested 3-Tier RIF (Coarse Pyramid Only, $k=0$) | 8.00 GB | 96.8% | `0.6500` |
 | **65,536 (64k)** | **3. Nested 3-Tier RIF + Top-16 Block Promotion** | **8.00 GB** | **96.8%** | **`0.9017` (>90%)** |
-| **262,144 (256k)** | 1. Flat RIF (`2,049` bands, modulo-$B$ aliasing $T > 4,096$) | 32.00 GB | 99.2% | `0.5138` |
+| **262,144 (256k)** | 1. Flat RIF (2,049 bands, modulo-B aliasing $T > 4,096$) | 32.00 GB | 99.2% | `0.5138` |
 | **262,144 (256k)** | 2. Nested 3-Tier RIF (Coarse Pyramid Only, $k=0$) | 32.00 GB | 99.2% | `0.6480` |
 | **262,144 (256k)** | **3. Nested 3-Tier RIF + Top-16 Block Promotion** | **32.00 GB** | **99.2%** | **`0.9876` (98.8%)** |
 
@@ -144,7 +144,7 @@ All three RIF variants below use the same **~256.4 MB (`0.25 GB`)** active GPU s
 
 ## 4. Repository Structure
 
-* [`complex_rif_core.py`](complex_rif_core.py) — Core implementation of `ComplexRIFManifold` (unitary phase rotation & conjugate demodulation), `HermitianINT8RIFBank` (half-spectrum per-band INT8 quantization), and `NestedMultiScaleRIF` (3-tier multi-scale spectral manifold with two-stage Top-$k$ block promotion).
+* [`complex_rif_core.py`](complex_rif_core.py) — Core implementation of `ComplexRIFManifold` (unitary phase rotation & conjugate demodulation), `HermitianINT8RIFBank` (half-spectrum per-band INT8 quantization), and `NestedMultiScaleRIF` (3-tier multi-scale spectral manifold with two-stage Top-k block promotion).
 * [`benchmark_nested_rif.py`](benchmark_nested_rif.py) — Reproducible verification suite auditing 500k-step unitary phase stability and benchmarking Flat RIF vs. 3-Tier Nested RIF on real `Meta-Llama-3-8B-Instruct` activations at 64k and 262k tokens.
 * [`requirements.txt`](requirements.txt) — Python dependencies (`torch`, `transformers`, `safetensors`, `numpy`).
 
