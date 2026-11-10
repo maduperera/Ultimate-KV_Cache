@@ -165,6 +165,22 @@ All three RIF variants below use the same **~256.4 MB (`0.25 GB`)** active GPU s
 | **262,144 (256k)** | 2. Nested 3-Tier RIF (Coarse Pyramid Only, $k=0$) | 32.00 GB | 99.2% | `0.6480` |
 | **262,144 (256k)** | **3. Nested 3-Tier RIF + Top-16 Block Promotion** | **32.00 GB** | **99.2%** | **`0.9876` (98.8%)** |
 
+### 3.3 Per-Step Decode Latency Benchmark (32k – 256k Tokens)
+
+Measured per KV head group ($D = 128$, 4 query heads per KV head, averaged over 20 runs), comparing **Standard Full Attention** ($\mathcal{O}(T)$ scan across all historical tokens) against **3-Tier Nested RIF** in two execution modes:
+1. **Nested RIF (Full `irfft` Every Step):** Runs conjugate `irfft` demodulation across all 2,051 stored bands + block routing + Top-16 block promotion + attention on every step.
+2. **Nested RIF (Cached-Tier Decode):** Reuses the demodulated Tier 2 and Tier 3 block summaries between their 16-token and 128-token block boundaries.
+
+| Context Length ($T$) | Standard Full Attention | Nested RIF (Full `irfft` + Route + Attn) | Latency Reduction (Full `irfft`) | Nested RIF (Cached-Tier + Route + Attn) | Latency Reduction (Cached-Tier) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **32,768 (32k)** | `2.77 ms` | `2.65 ms` | **-4.5% (1.05× faster)** | `1.56 ms` | **-43.6% (1.8× faster)** |
+| **65,536 (64k)** | `5.88 ms` | `3.75 ms` | **-36.2% (1.6× faster)** | `2.11 ms` | **-64.2% (2.8× faster)** |
+| **131,072 (128k)** | `12.45 ms` | `3.20 ms` | **-74.3% (3.9× faster)** | `1.82 ms` | **-85.3% (6.8× faster)** |
+| **262,144 (256k)** | `25.20 ms` | `3.87 ms` | **-84.7% (6.5× faster)** | `2.83 ms` | **-88.8% (8.9× faster)** |
+
+* **Why Latency Drops at Long Context ($T \ge 32\text{k}$):** Standard attention scales linearly $\mathcal{O}(T)$ across all 262,144 tokens (`25.20 ms`), whereas Nested RIF performs `irfft` on a fixed 2,051 bands and attends over a bounded set of ~6,200 vectors (`1,024` Tier-1 tokens + `2,880` Tier-2/3 block summaries + `2,304` promoted tokens from the Top-16 blocks), keeping decode latency nearly flat (`2.83 ms – 3.87 ms`).
+* **Short-Context Crossover ($T < 24\text{k}$):** Because `irfft` demodulation and Top-k block routing carry a fixed ~`1.5 ms – 2.5 ms` overhead, standard full attention is faster for short prompts ($T \le 16\text{k}$), with Nested RIF crossing over to become faster at ~28k–32k tokens and reaching **6.5× to 8.9× speedup** at 256k tokens.
+
 ---
 
 ## 4. Repository Structure

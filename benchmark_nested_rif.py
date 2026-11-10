@@ -151,7 +151,101 @@ def run_llama3_nested_rif_benchmark():
         print("-" * 100)
 
 
+def run_latency_benchmark():
+    print("\n" + "=" * 100)
+    print("[3/3] PER-STEP DECODE LATENCY BENCHMARK (32k - 256k TOKENS)")
+    print("=" * 100)
+    D, NQ, QH = 128, 1, 4
+    nested = NestedMultiScaleRIF()
+
+    print(
+        f"{'Context (T)':>12} | {'Std Full Attn':>14} | {'RIF (Full irfft+Route+Attn)':>30} | "
+        f"{'RIF (Cached-Tier+Route+Attn)':>32}"
+    )
+    print("-" * 100)
+
+    for T in [32768, 65536, 131072, 262144]:
+        K = torch.randn(T, D)
+        V = torch.randn(T, D)
+        q = torch.randn(NQ, QH, D)
+
+        s_len, r_len = nested.sink_tokens, nested.recent_tokens
+        t2_span = min(nested.tier2_span, max(0, T - s_len - r_len))
+        t2_num_blk = t2_span // nested.tier2_block_size
+        mid_start = T - r_len - t2_span
+        t3_num_blk = max(0, mid_start - s_len) // nested.tier3_block_size
+        deep_end = s_len + t3_num_blk * nested.tier3_block_size
+
+        t0 = time.perf_counter()
+        for _ in range(20):
+            s_ref = torch.einsum("qhd,td->hqt", q, K) / math.sqrt(D)
+            _ = torch.einsum("hqt,td->hqd", s_ref.softmax(dim=-1), V)
+        std_ms = (time.perf_counter() - t0) * 1000.0 / 20.0
+
+        k_t1_spec = HermitianINT8RIFBank.quantize_complex_int8(
+            torch.fft.rfft(torch.cat([K[:s_len], K[T - r_len :]]), n=nested.tier1_b_eff, dim=0)
+        )
+        v_t1_spec = HermitianINT8RIFBank.quantize_complex_int8(
+            torch.fft.rfft(torch.cat([V[:s_len], V[T - r_len :]]), n=nested.tier1_b_eff, dim=0)
+        )
+        k_t2_raw = K[mid_start : mid_start + t2_span].view(t2_num_blk, 16, D)
+        v_t2_raw = V[mid_start : mid_start + t2_span].view(t2_num_blk, 16, D)
+        k_t2_spec = HermitianINT8RIFBank.quantize_complex_int8(
+            torch.fft.rfft(k_t2_raw.mean(1), n=nested.tier2_b_eff, dim=0)
+        )
+        v_t2_spec = HermitianINT8RIFBank.quantize_complex_int8(
+            torch.fft.rfft(v_t2_raw.mean(1), n=nested.tier2_b_eff, dim=0)
+        )
+        k_t3_raw = K[s_len:deep_end].view(t3_num_blk, 128, D)
+        v_t3_raw = V[s_len:deep_end].view(t3_num_blk, 128, D)
+        k_t3_spec = HermitianINT8RIFBank.quantize_complex_int8(
+            torch.fft.rfft(k_t3_raw.mean(1), n=nested.tier3_b_eff, dim=0)
+        )
+        v_t3_spec = HermitianINT8RIFBank.quantize_complex_int8(
+            torch.fft.rfft(v_t3_raw.mean(1), n=nested.tier3_b_eff, dim=0)
+        )
+
+        t1 = time.perf_counter()
+        for _ in range(20):
+            k_t1 = torch.fft.irfft(k_t1_spec, n=nested.tier1_b_eff, dim=0)
+            v_t1 = torch.fft.irfft(v_t1_spec, n=nested.tier1_b_eff, dim=0)
+            k_t2_m = torch.fft.irfft(k_t2_spec, n=nested.tier2_b_eff, dim=0)[:t2_num_blk]
+            v_t2_m = torch.fft.irfft(v_t2_spec, n=nested.tier2_b_eff, dim=0)[:t2_num_blk]
+            k_t3_m = torch.fft.irfft(k_t3_spec, n=nested.tier3_b_eff, dim=0)[:t3_num_blk]
+            v_t3_m = torch.fft.irfft(v_t3_spec, n=nested.tier3_b_eff, dim=0)[:t3_num_blk]
+            s2 = torch.einsum("qhd,bd->hqb", q, k_t2_m) / math.sqrt(D)
+            _, top2 = s2.amax(dim=(0, 1)).topk(16)
+            s3 = torch.einsum("qhd,bd->hqb", q, k_t3_m) / math.sqrt(D)
+            _, top3 = s3.amax(dim=(0, 1)).topk(16)
+            k_all = torch.cat([k_t1, k_t3_m, k_t2_m, k_t3_raw[top3].reshape(-1, D), k_t2_raw[top2].reshape(-1, D)], dim=0)
+            v_all = torch.cat([v_t1, v_t3_m, v_t2_m, v_t3_raw[top3].reshape(-1, D), v_t2_raw[top2].reshape(-1, D)], dim=0)
+            sc = torch.einsum("qhd,td->hqt", q, k_all) / math.sqrt(D)
+            _ = torch.einsum("hqt,td->hqd", sc.softmax(dim=-1), v_all)
+        rif_decode_ms = (time.perf_counter() - t1) * 1000.0 / 20.0
+
+        t2 = time.perf_counter()
+        for _ in range(20):
+            s2 = torch.einsum("qhd,bd->hqb", q, k_t2_m) / math.sqrt(D)
+            _, top2 = s2.amax(dim=(0, 1)).topk(16)
+            s3 = torch.einsum("qhd,bd->hqb", q, k_t3_m) / math.sqrt(D)
+            _, top3 = s3.amax(dim=(0, 1)).topk(16)
+            k_all = torch.cat([k_t1, k_t3_m, k_t2_m, k_t3_raw[top3].reshape(-1, D), k_t2_raw[top2].reshape(-1, D)], dim=0)
+            v_all = torch.cat([v_t1, v_t3_m, v_t2_m, v_t3_raw[top3].reshape(-1, D), v_t2_raw[top2].reshape(-1, D)], dim=0)
+            sc = torch.einsum("qhd,td->hqt", q, k_all) / math.sqrt(D)
+            _ = torch.einsum("hqt,td->hqd", sc.softmax(dim=-1), v_all)
+        rif_cached_ms = (time.perf_counter() - t2) * 1000.0 / 20.0
+
+        p1 = 100.0 * (rif_decode_ms - std_ms) / std_ms
+        p2 = 100.0 * (rif_cached_ms - std_ms) / std_ms
+        print(
+            f"{T:>12,d} | {std_ms:>11.2f} ms | {rif_decode_ms:>14.2f} ms ({p1:+5.1f}%)   | "
+            f"{rif_cached_ms:>14.2f} ms ({p2:+5.1f}%, {std_ms/rif_cached_ms:.1f}x)"
+        )
+    print("=" * 100)
+
+
 if __name__ == "__main__":
     verify_unitary_stability()
     run_llama3_nested_rif_benchmark()
+    run_latency_benchmark()
 
