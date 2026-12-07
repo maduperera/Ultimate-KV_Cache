@@ -1,5 +1,13 @@
 # Kalpana-RIF: Unitary Phase-Rotation & Hierarchical Multi-Scale Spectral Manifold (Nested RIF)
 
+> **Status — verified end-to-end results are in [RESULTS.md](RESULTS.md).** Full-model runs (Llama-3-8B and Qwen3-8B on CPU at 8k; Qwen3-4B-Instruct-2507 on an A100-80GB from 8k to 262k tokens) compare nested RIF against packed 4-bit KV, Quest, hierarchical Quest and a plain-4-bit pyramid, all tuned to the **same whole-model GPU bytes and the same host→GPU transfer per decoded token** (memory and transfer are byte counts of the stored tensors):
+> * The spectral (phase-rotation / FFT) encoding gives **no accuracy benefit** over a plain 4-bit pyramid, and equal or slightly worse perplexity.
+> * The GPU state is ~95× smaller than BF16 KV at 262k tokens (~0.4 GB vs 36.8 GB, with ~11.4 GB of 4-bit blocks held in host RAM), but with top-16 block promotion retrieval falls to ~25–57% at 262k (Quest / hierarchical Quest are best); full packed 4-bit KV stays at 98.9% (11.5 GB).
+> * "Constant space" holds for **GPU** memory only up to the tier horizon; host memory grows with context. An in-place INT8 spectral state drifts and needs an FP32 shadow (3.9× the memory).
+> * The benchmark tables in sections 3.x below are single-layer (layer 0, one KV head) microbenchmarks and a CPU latency microbenchmark; they are kept for reference and are **superseded by RESULTS.md**.
+>
+> Reproduce: `python3 -u eval_kv_methods.py --model llama3-8b --task wikitext --lengths 8000` · GPU sweep: [`cloud/`](cloud/README.md) · code: `kv_methods.py`, `eval_kv_methods.py`, `benchmark_write_path.py`, `make_results_md.py`.
+
 **Kalpana-RIF** replaces the linearly growing $\mathcal{O}(T)$ GPU KV cache in Transformer LLMs with a constant-space $\mathcal{O}(1)$ **Hierarchical Multi-Scale Resonant Interference Field (Nested RIF)**.
 
 By combining **Unitary Phase Modulation** ($\lvert e^{i\omega_b t}\rvert = 1$), **Conjugate Phase Demodulation** (`irfft`), **Hermitian Half-Spectrum INT8 Quantization**, and a **3-Tier Multi-Scale Spectral Pyramid** that enforces $T_{\text{effective}} \le B_{\text{eff}}$ within every tier, Kalpana-RIF eliminates modulo-B phase cross-talk while maintaining a fixed **~256.4 MB (`0.25 GB`)** active GPU spectral footprint across all 32 layers of `Meta-Llama-3-8B-Instruct`.

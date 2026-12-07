@@ -1,0 +1,10 @@
+transformers>=4.51
+safetensors
+huggingface_hub
+tokenizers
+pandas
+pyarrow
+numpy
+# torch with CUDA: install the build that matches the GPU image, e.g. pip install torch --index-url https://download.pytorch.org/whl/cu124
+torch>=2.2
+
