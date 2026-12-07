@@ -139,6 +139,8 @@ if PLAN in PLANS and torch.cuda.is_available():
 
 
 def view():
+    if not PLAN and os.path.exists("RESULTS.md"):          # idle public page: show the verified results
+        return open("RESULTS.md").read()
     tail = open(LOG).read()[-9000:] if os.path.exists(LOG) else ""
     hw = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU (nothing is run on CPU)"
     return f"plan={PLAN or '-'} | hardware={hw} | status={state['status']} | elapsed={(time.time() - state['t0']) / 60:.0f} min\n\n{tail}"

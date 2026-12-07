@@ -6,6 +6,8 @@
 > * "Constant space" holds for **GPU** memory only up to the tier horizon; host memory grows with context. An in-place INT8 spectral state drifts and needs an FP32 shadow (3.9× the memory).
 > * The benchmark tables in sections 3.x below are single-layer (layer 0, one KV head) microbenchmarks and a CPU latency microbenchmark; they are kept for reference and are **superseded by RESULTS.md**.
 >
+> **Try it:** 10-second CPU demo `python3 demo_kv_methods.py 262144 36 8` (exact GPU/host bytes and transfer per token of every method) · Hugging Face Space (code + results page): https://huggingface.co/spaces/MaduRox/UltimateKVCache · raw results: https://huggingface.co/datasets/MaduRox/UltimateKVCache-results
+>
 > Reproduce: `python3 -u eval_kv_methods.py --model llama3-8b --task wikitext --lengths 8000` · GPU sweep: [`cloud/`](cloud/README.md) · code: `kv_methods.py`, `eval_kv_methods.py`, `benchmark_write_path.py`, `make_results_md.py`.
 
 **Kalpana-RIF** replaces the linearly growing $\mathcal{O}(T)$ GPU KV cache in Transformer LLMs with a constant-space $\mathcal{O}(1)$ **Hierarchical Multi-Scale Resonant Interference Field (Nested RIF)**.
