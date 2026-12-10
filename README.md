@@ -4,6 +4,8 @@
 > * The spectral (phase-rotation / FFT) encoding gives **no accuracy benefit** over a plain 4-bit pyramid, and equal or slightly worse perplexity.
 > * The GPU state is ~95× smaller than BF16 KV at 262k tokens (~0.4 GB vs 36.8 GB, with ~11.4 GB of 4-bit blocks held in host RAM), but with top-16 block promotion retrieval falls to ~25–57% at 262k (Quest / hierarchical Quest are best); full packed 4-bit KV stays at 98.9% (11.5 GB).
 > * "Constant space" holds for **GPU** memory only up to the tier horizon; host memory grows with context. An in-place INT8 spectral state drifts and needs an FP32 shadow (3.9× the memory).
+> * **Why retrieval drops at 32k+ (diagnosed):** the cause is the **block router**, not the spectral residual. Mean/salient-key summaries of 128-token blocks put the needle block in the top-16 only 43% (32k) / 26% (64k) of the time, versus 96% / 89% for Quest min/max bounds. Min/max routing + the RIF residual tail restores 100% (32k) / 89.1% (64k) needle accuracy. A CPU study of an RIF-native matched-filter router ("token carriers") finds it works for **multi-token (~10-token) contiguous needles up to ~64k** but fails on single-token needles and degrades beyond 128k. See [Section 3.4](#34-qwen3-diagnostics-why-retrieval-drops-at-32k-and-router-experiments) · [RESULTS_DIAG.md](RESULTS_DIAG.md) · [RESULTS_ROUTING.md](RESULTS_ROUTING.md).
+> * Not yet done: end-to-end runs on Qwen3-8B and Qwen3.5-9B; the router study is CPU-only and open-loop.
 > * The benchmark tables in sections 3.x below are single-layer (layer 0, one KV head) microbenchmarks and a CPU latency microbenchmark; they are kept for reference and are **superseded by RESULTS.md**.
 >
 > **Try it:** 10-second CPU demo `python3 demo_kv_methods.py 262144 36 8` (exact GPU/host bytes and transfer per token of every method) · Hugging Face Space (code + results page): https://huggingface.co/spaces/MaduRox/UltimateKVCache · raw results: https://huggingface.co/datasets/MaduRox/UltimateKVCache-results
@@ -191,12 +193,57 @@ Measured per KV head group ($D = 128$, 4 query heads per KV head, averaged over 
 * **Why Latency Drops at Long Context ($T \ge 32\text{k}$):** Standard attention scales linearly $\mathcal{O}(T)$ across all 262,144 tokens (`25.20 ms`), whereas Nested RIF performs `irfft` on a fixed 2,051 bands and attends over a bounded set of ~6,200 vectors (`1,024` Tier-1 tokens + `2,880` Tier-2/3 block summaries + `2,304` promoted tokens from the Top-16 blocks), keeping decode latency nearly flat (`2.83 ms – 3.87 ms`).
 * **Short-Context Crossover ($T < 24\text{k}$):** Because `irfft` demodulation and Top-k block routing carry a fixed ~`1.5 ms – 2.5 ms` overhead, standard full attention is faster for short prompts ($T \le 16\text{k}$), with Nested RIF crossing over to become faster at ~28k–32k tokens and reaching **6.5× to 8.9× speedup** at 256k tokens.
 
+### 3.4 Qwen3 diagnostics: why retrieval drops at 32k+, and router experiments
+
+Caveats are given for each part. Full tables are in [RESULTS.md](RESULTS.md) (sweep), [RESULTS_DIAG.md](RESULTS_DIAG.md) and [RESULTS_ROUTING.md](RESULTS_ROUTING.md).
+
+**(a) A100 sweep, Qwen3-4B-Instruct-2507** (needle: 3 prompts x 9 depths; routed methods ~0.38-0.42 GB GPU, top-16):
+
+| T | Packed 4-bit KV | Quest | Hier-Quest | Nested spectral | Plain 4-bit pyramid |
+|---|---|---|---|---|---|
+| 8k | 100% | 100% | 100% | 100% | 100% |
+| 32k | 100% | 100% | 100% | 78.5% | 79.8% |
+| 64k | 100% | 100% | 95.1% | 58.9% | 53.5% |
+| 128k | 100% | 73.6% | 72.6% | 37.7% | 40.0% |
+| 262k | 98.9% | 50.6% | 56.9% | 27.8% | 25.4% |
+
+WikiText dNLL vs exact KV at 262k: packed 4-bit +0.017, Quest +0.267, Hier-Quest +0.168, nested +0.531, plain pyramid +0.437 (2 windows; differences between nested and plain pyramid are within noise).
+
+**(b) Diagnostic (A100, Qwen3-4B-Instruct-2507, needle only).** Tier-3 (128-token block) hit rate of the true needle block in the top-16: mean/salient-key scorer **0.43 @32k, 0.26 @64k**; Quest min/max **0.96 / 0.89**. Dropping the residual spectral tail changes nothing (it carries ~3% of softmax mass). Hybrid (min/max routing + RIF residual): **100% @32k, 89.1% @64k** needle (Quest 100% / 100%) at 313 / 368 MiB GPU vs Quest 199 / 225 MiB. The WikiText comparison of the hybrid against Quest has not been run.
+
+**(c) Router study on real Qwen3-8B retrieval heads (CPU, open-loop).** 2,017 retrieval (query, key) pairs from a real Qwen3-8B dump; synthetic contexts assembled from real blocks of one 4k prompt (3 needles); top-16 block hit rate; no confidence intervals. "Token carriers" keep the lowest 1/rho of the rFFT bands along the token axis (260 B per band per KV head-layer: 128 x INT8 complex + scale) and demodulate the query against them (a matched filter).
+
+| 64k, 120 queries/cell | 10-token span | 1-token needle | span + true RoPE offsets |
+|---|---|---|---|
+| Carriers 1/16 (2,048 bands, ~146 MiB/model) | 0.93 | 0.14 | 0.69 |
+| Carriers 1/8 (4,096 bands, ~292 MiB/model) | 0.97 | 0.25 | 0.85 |
+| Quest32 min/max (2048 B/block) | 0.88 | 0.92 | 0.80 |
+| Quest128 min/max (512 B/block) | 0.23 | 0.23 | 0.14 |
+| Current mean/max-norm (512 B/block) | 0.14 | 0.08 | 0.13 |
+| Oracle max-logit (exact) | 0.97 | 0.97 | 0.78 |
+
+With sink-like high-norm distractors injected, Quest32 falls to 0.24 (span) while carriers stay at 0.93. Carriers win only through coherent integration over a contiguous multi-token needle; for a single token they lose. True long-range RoPE phases lower carrier hit rates, but the exact oracle also drops, so part of the loss is in the data.
+
+**Fixed-size index vs context length** (natural, true RoPE; hit@16 / whole-model index size, 36 layers x 8 KV heads):
+
+| Index | 32k | 64k | 128k | 262k |
+|---|---|---|---|---|
+| Carriers, fixed 4,096 bands (292 MiB) | 0.97 | 0.90 | 0.48 | 0.11 |
+| Carriers, fixed 8,192 bands (585 MiB) | 0.99 | 0.92 | 0.63 | 0.24 |
+| Quest32 min/max (144 -> 1,152 MiB, grows with T) | 0.85 | 0.76 | 0.44 | 0.29 |
+| Current mean/max-norm (36 -> 288 MiB) | 0.21 | 0.13 | 0.09 | 0.08 |
+
+A fixed-size index holds up to ~64k and degrades beyond ~128k; even the exact oracle falls at 262k (0.33). CPU cost per query at 262k is ~5-6 ms for carriers vs ~19 ms for Quest32. These are router-only measurements: end-to-end accuracy with the carrier router inside the cache has **not** been measured.
+
 ---
 
 ## 4. Repository Structure
 
 * [`complex_rif_core.py`](complex_rif_core.py) — Core implementation of `ComplexRIFManifold` (unitary phase rotation & conjugate demodulation), `HermitianINT8RIFBank` (half-spectrum per-band INT8 quantization), and `NestedMultiScaleRIF` (3-tier multi-scale spectral manifold with two-stage Top-k block promotion).
 * [`benchmark_nested_rif.py`](benchmark_nested_rif.py) — Reproducible verification suite auditing 500k-step unitary phase stability and benchmarking Flat RIF vs. 3-Tier Nested RIF on real `Meta-Llama-3-8B-Instruct` activations at 64k and 262k tokens.
+* [`kv_methods.py`](kv_methods.py), [`eval_kv_methods.py`](eval_kv_methods.py) — KV-cache methods (packed 4-bit, Quest, Hier-Quest, nested/plain pyramids, hybrid routing) and the needle / WikiText evaluation harness (`--diag` for the router diagnostic).
+* [`routing_matched_filter.py`](routing_matched_filter.py), [`routing_followup.py`](routing_followup.py) — CPU router experiments (carriers, span vs single-token needles, true RoPE offsets, fixed-size index scaling).
+* [`RESULTS.md`](RESULTS.md), [`RESULTS_DIAG.md`](RESULTS_DIAG.md), [`RESULTS_ROUTING.md`](RESULTS_ROUTING.md) — results.
 * [`requirements.txt`](requirements.txt) — Python dependencies (`torch`, `transformers`, `safetensors`, `numpy`).
 
 ## 5. Quick Start

@@ -19,6 +19,7 @@ PY = sys.executable
 EV = [PY, "-u", "eval_kv_methods.py", "--model", "qwen3-4b-2507", "--device", "cuda"]
 METHODS = "exact,int4,quest_d,nested_d,nested_sh_d,plain_d,hier_d"
 DEPTHS = "0.1,0.3,0.5;0.2,0.5,0.8;0.35,0.65,0.9"
+DIAGM = "exact,quest_d,nested_d,nested_nores_d,hyb_d,hyb_unit_d"
 
 
 def ev(task, lengths, windows, tag, m=192):
@@ -32,6 +33,8 @@ def lat(lengths, steps, tag):
 
 
 PLANS = {
+    "diag": [("diag_32k_64k", EV + ["--task", "needle", "--lengths", "32768", "65536", "--windows", "3", "--methods", DIAGM, "--diag",
+                                    "--depth-sets", DEPTHS, "--out", f"{OUT}/diag.json"])],
     "smoke": [ev("wikitext", [8192], 2, "smoke_ppl_8k", 96), ev("needle", [8192], 1, "smoke_niah_8k", 96), lat([8192], 4096, "smoke_latency")],
     "trimmed": [ev("wikitext", [8192, 32768], 4, "ppl_8k_32k", 96), ev("wikitext", [65536], 2, "ppl_64k", 96), ev("wikitext", [131072], 1, "ppl_128k", 96),
                 ev("needle", [8192, 32768], 3, "niah_8k_32k", 96), ev("needle", [65536, 131072], 2, "niah_64k_128k", 96),

@@ -122,12 +122,18 @@ class SpecShadow:
         return torch.fft.irfft(_quant_ri(self.spec), n=self.n, dim=0)[: self.L]
 
 
-def _attn(q4, ks, vs, lw=None):
+def _attn(q4, ks, vs, lw=None, want_probs=False):
     K, V = torch.cat(ks), torch.cat(vs)
     s = (q4 @ K.T) * SCALE
     if lw is not None:
         s = s + torch.cat(lw)
-    return s.softmax(-1) @ V
+    p = s.softmax(-1)
+    return (p @ V, p) if want_probs else p @ V
+
+
+def _minmax_scores(q4, mn, mx):
+    """Quest upper bound sum_d max(q_d*min_d, q_d*max_d), max over the 4 query heads sharing the KV head."""
+    return torch.maximum(q4[:, None, :] * mn[None], q4[:, None, :] * mx[None]).sum(-1).amax(0)
 
 
 def layout(Tp, sink, recent, b2, nb2max, b3):
@@ -192,7 +198,7 @@ class QuestInt4:
         lo = hi - nb * page
         idx = torch.cat([torch.arange(lo, device=dev), torch.arange(hi, Tp, device=dev)])
         self.wk, self.wv = Packed4(Kp[idx]), Packed4(Vp[idx])
-        self.nb, self.page, self.topk = nb, page, min(topk, nb)
+        self.nb, self.page, self.topk, self.lo, self.win_pos = nb, page, min(topk, nb), lo, idx
         if nb:
             rk, rv = Kp[lo:hi].reshape(nb, page, D), Vp[lo:hi].reshape(nb, page, D)
             self.pmin, self.pmax = rk.amin(1).half(), rk.amax(1).half()
@@ -207,12 +213,21 @@ class QuestInt4:
     def host_bytes(self): return (self.pk.nbytes + self.pv.nbytes) if self.nb else 0
     def promoted_tokens(self): return self.topk * self.page
 
+    def _select(self, q4):
+        return _minmax_scores(q4, self.pmin.float(), self.pmax.float()).topk(self.topk).indices
+
+    def positions_for(self, q4):
+        """(promoted token positions, always-visible window positions) - for routing diagnostics"""
+        dev = self.win_pos.device
+        if not self.nb:
+            return torch.zeros(0, dtype=torch.long, device=dev), self.win_pos
+        sel = self._select(q4)
+        return (self.lo + sel[:, None] * self.page + torch.arange(self.page, device=dev)[None]).reshape(-1), self.win_pos
+
     def attend(self, q4, ak, av, use_cache=True):
         ks, vs, xfer = [self.wk.dequant(), ak], [self.wv.dequant(), av], 0
         if self.nb:
-            mn, mx = self.pmin.float(), self.pmax.float()
-            sc = torch.maximum(q4[:, None, :] * mn[None], q4[:, None, :] * mx[None]).sum(-1).amax(0)
-            sel = sc.topk(self.topk).indices
+            sel = self._select(q4)
             gk, gv = self.pk[sel], self.pv[sel]
             xfer = gk.nbytes + gv.nbytes
             ks.append(gk.dequant().reshape(-1, D)); vs.append(gv.dequant().reshape(-1, D))
@@ -228,12 +243,12 @@ class HierQuest:
         rec_lo, nb2, hi3, nb3, lo3 = layout(Tp, sink, recent, b2, nb2max, b3)
         idx = torch.cat([torch.arange(lo3, device=dev), torch.arange(rec_lo, Tp, device=dev)])
         self.wk, self.wv = Packed4(Kp[idx]), Packed4(Vp[idx])
-        self.topk, self.tiers = topk, []
+        self.topk, self.tiers, self.win_pos = topk, [], idx
         for lo, hi, nb, bs in ((hi3, rec_lo, nb2, b2), (lo3, hi3, nb3, b3)):
             if nb == 0:
                 continue
             rk, rv = Kp[lo:hi].reshape(nb, bs, D), Vp[lo:hi].reshape(nb, bs, D)
-            self.tiers.append(dict(nb=nb, bs=bs, mn=rk.amin(1).half(), mx=rk.amax(1).half(), pk=Packed4(rk), pv=Packed4(rv)))
+            self.tiers.append(dict(nb=nb, bs=bs, lo=lo, mn=rk.amin(1).half(), mx=rk.amax(1).half(), pk=Packed4(rk), pv=Packed4(rv)))
 
     def gpu_bytes(self):
         return self.wk.nbytes + self.wv.nbytes + sum(nbytes(t["mn"], t["mx"]) for t in self.tiers)
@@ -244,11 +259,18 @@ class HierQuest:
     def host_bytes(self): return sum(t["pk"].nbytes + t["pv"].nbytes for t in self.tiers)
     def promoted_tokens(self): return sum(min(self.topk, t["nb"]) * t["bs"] for t in self.tiers)
 
+    def _select(self, t, q4):
+        return _minmax_scores(q4, t["mn"].float(), t["mx"].float()).topk(min(self.topk, t["nb"])).indices
+
+    def positions_for(self, q4):
+        dev = self.win_pos.device
+        pos = [(t["lo"] + self._select(t, q4)[:, None] * t["bs"] + torch.arange(t["bs"], device=dev)[None]).reshape(-1) for t in self.tiers]
+        return (torch.cat(pos) if pos else torch.zeros(0, dtype=torch.long, device=dev)), self.win_pos
+
     def attend(self, q4, ak, av, use_cache=True):
         ks, vs, xfer = [self.wk.dequant(), ak], [self.wv.dequant(), av], 0
         for t in self.tiers:
-            sc = torch.maximum(q4[:, None, :] * t["mn"].float()[None], q4[:, None, :] * t["mx"].float()[None]).sum(-1).amax(0)
-            sel = sc.topk(min(self.topk, t["nb"])).indices
+            sel = self._select(t, q4)
             gk, gv = t["pk"][sel], t["pv"][sel]
             xfer += gk.nbytes + gv.nbytes
             ks.append(gk.dequant().reshape(-1, D)); vs.append(gv.dequant().reshape(-1, D))
@@ -256,24 +278,37 @@ class HierQuest:
 
 
 class NestedRIF:
+    """3-tier pyramid. route: 'meansal' (block-mean K + max-norm key score, the original router) or 'minmax' (Quest channel
+    bounds). residual: how un-promoted blocks are represented: 'logsize' (coarse block-mean K/V, softmax weight x block size,
+    the original), 'unit' (same summaries, weight 1), 'drop' (nothing, like Quest)."""
     name = "nested"
 
-    def __init__(self, Kp, Vp, sink=64, recent=960, b2=16, nb2max=960, b3=128, topk=16, store="spectral"):
+    def __init__(self, Kp, Vp, sink=64, recent=960, b2=16, nb2max=960, b3=128, topk=16, store="spectral",
+                 route="meansal", residual="logsize"):
         Store = {"spectral": SpecInt8, "plain": PlainStore, "shadow": SpecShadow}[store]
         dev, Tp = Kp.device, Kp.shape[0]
         rec_lo, nb2, hi3, nb3, lo3 = layout(Tp, sink, recent, b2, nb2max, b3)
-        self.topk = topk
+        self.topk, self.route, self.residual, self.collect, self.last_stats = topk, route, residual, False, None
+        self.bounds = (lo3, hi3, rec_lo)
+        self.win_pos = torch.cat([torch.arange(lo3, device=dev), torch.arange(rec_lo, Tp, device=dev)])
         self.hk = Store(torch.cat([Kp[:lo3], Kp[rec_lo:]]))
         self.hv = Store(torch.cat([Vp[:lo3], Vp[rec_lo:]]))
         self.tiers = []
+        need_mk = route == "meansal" or residual != "drop"
         for lo, hi, nb, bs in ((hi3, rec_lo, nb2, b2), (lo3, hi3, nb3, b3)):
             if nb == 0:
                 continue
             rk, rv = Kp[lo:hi].reshape(nb, bs, D), Vp[lo:hi].reshape(nb, bs, D)
-            sal = rk.norm(dim=-1).argmax(-1)
-            ar = torch.arange(nb, device=dev)
-            self.tiers.append(dict(bs=bs, nb=nb, mk=Store(rk.mean(1)), mv=Store(rv.mean(1)), sk=Store(rk[ar, sal]),
-                                   pk=Packed4(rk), pv=Packed4(rv)))
+            t = dict(bs=bs, nb=nb, lo=lo, pk=Packed4(rk), pv=Packed4(rv))
+            if need_mk:
+                t["mk"] = Store(rk.mean(1))
+            if residual != "drop":
+                t["mv"] = Store(rv.mean(1))
+            if route == "meansal":
+                t["sk"] = Store(rk[torch.arange(nb, device=dev), rk.norm(dim=-1).argmax(-1)])
+            else:
+                t["mn"], t["mx"] = rk.amin(1).half(), rk.amax(1).half()
+            self.tiers.append(t)
         self._c = {}
 
     def _get(self, key, st):
@@ -284,7 +319,9 @@ class NestedRIF:
     def gpu_bytes(self):
         b = self.hk.nbytes + self.hv.nbytes
         for t in self.tiers:
-            b += t["mk"].nbytes + t["mv"].nbytes + t["sk"].nbytes
+            b += sum(t[k].nbytes for k in ("mk", "mv", "sk") if k in t)
+            if "mn" in t:
+                b += nbytes(t["mn"], t["mx"])
         return b
 
     def buffer_bytes(self):
@@ -295,29 +332,58 @@ class NestedRIF:
     def host_bytes(self): return sum(t["pk"].nbytes + t["pv"].nbytes for t in self.tiers)
     def promoted_tokens(self): return sum(min(self.topk, t["nb"]) * t["bs"] for t in self.tiers) if self.topk else 0
 
+    def _select(self, ti, q4):
+        t = self.tiers[ti]
+        if self.route == "minmax":
+            sc = _minmax_scores(q4, t["mn"].float(), t["mx"].float())
+        else:
+            sc = torch.maximum(q4 @ self._get((ti, "mk"), t["mk"]).T, q4 @ self._get((ti, "sk"), t["sk"]).T).amax(0)
+        return sc.topk(min(self.topk, t["nb"])).indices
+
+    def positions_for(self, q4):
+        dev = self.win_pos.device
+        pos = [(t["lo"] + self._select(ti, q4)[:, None] * t["bs"] + torch.arange(t["bs"], device=dev)[None]).reshape(-1)
+               for ti, t in enumerate(self.tiers)] if self.topk else []
+        return (torch.cat(pos) if pos else torch.zeros(0, dtype=torch.long, device=dev)), self.win_pos
+
     def attend(self, q4, ak, av, use_cache=True):
         if not use_cache:
             self._c.clear()
         hk, hv = self._get("hk", self.hk), self._get("hv", self.hv)
+        dev = hk.device
         ks, vs = [hk, ak], [hv, av]
-        lw = [torch.zeros(len(hk) + len(ak), device=hk.device)]
+        lw = [torch.zeros(len(hk) + len(ak), device=dev)]
+        labels = [("win", len(hk)), ("ans", len(ak))]
         xfer = 0
         for ti, t in enumerate(self.tiers):
-            mk, mv = self._get((ti, "mk"), t["mk"]), self._get((ti, "mv"), t["mv"])
             nb, bs = t["nb"], t["bs"]
+            have_res = self.residual != "drop"
+            mk = self._get((ti, "mk"), t["mk"]) if have_res else None
+            mv = self._get((ti, "mv"), t["mv"]) if have_res else None
             if self.topk:
-                sk = self._get((ti, "sk"), t["sk"])
-                sc = torch.maximum(q4 @ mk.T, q4 @ sk.T).amax(0)
-                sel = sc.topk(min(self.topk, nb)).indices
-                keep = torch.ones(nb, dtype=torch.bool, device=mk.device)
+                sel = self._select(ti, q4)
+                keep = torch.ones(nb, dtype=torch.bool, device=dev)
                 keep[sel] = False
                 gk, gv = t["pk"][sel], t["pv"][sel]
                 xfer += gk.nbytes + gv.nbytes
-                ks += [gk.dequant().reshape(-1, D), mk[keep]]
-                vs += [gv.dequant().reshape(-1, D), mv[keep]]
-                lw += [torch.zeros(len(sel) * bs, device=mk.device), torch.full((int(keep.sum()),), math.log(bs), device=mk.device)]
-            else:
-                ks.append(mk); vs.append(mv); lw.append(torch.full((nb,), math.log(bs), device=mk.device))
+                ks.append(gk.dequant().reshape(-1, D)); vs.append(gv.dequant().reshape(-1, D))
+                lw.append(torch.zeros(len(sel) * bs, device=dev)); labels.append(("promo", len(sel) * bs))
+                if have_res:
+                    nk = int(keep.sum())
+                    ks.append(mk[keep]); vs.append(mv[keep])
+                    lw.append(torch.full((nk,), math.log(bs) if self.residual == "logsize" else 0.0, device=dev)); labels.append(("resid", nk))
+            elif have_res:
+                ks.append(mk); vs.append(mv)
+                lw.append(torch.full((nb,), math.log(bs) if self.residual == "logsize" else 0.0, device=dev)); labels.append(("resid", nb))
+        if self.collect:
+            out, p = _attn(q4, ks, vs, lw, want_probs=True)
+            off, share = 0, 0.0
+            for name, n in labels:
+                if name == "resid":
+                    share += float(p[:, off:off + n].sum(-1).mean())
+                off += n
+            self.last_stats = dict(residual_share=share)
+            return out, xfer
         return _attn(q4, ks, vs, lw), xfer
 
 

@@ -34,6 +34,7 @@ ap.add_argument("--device", default="cpu")
 ap.add_argument("--depth-sets", default="0.15,0.45,0.75", help="needle depths per prompt; ';' separates prompts")
 ap.add_argument("--sanity-prompt", default=None, help="print top-5 next tokens of this prompt and exit")
 ap.add_argument("--out", default=None, help="write JSON results here")
+ap.add_argument("--diag", action="store_true", help="needle routing diagnostic: router recall, residual share, attention-output error (needs method 'exact')")
 args = ap.parse_args()
 DEV = torch.device(args.device)
 GPU = DEV.type == "cuda"
@@ -137,10 +138,11 @@ def needle_prompt(target, w):
         F_total -= (len(enc["input_ids"]) - target) + 8
     offs = enc["offset_mapping"]
     a0 = next(i for i, (s, e) in enumerate(offs) if s >= len(text + tail))
-    meta = dict(depths=depths, needle={}, code_idx={})
+    meta = dict(depths=depths, needle={}, needle_idx={}, code_idx={})
     for k, c in codes.items():
         ns = full.find(c); ne = ns + len(c)
         meta["needle"][k] = next(i for i, (s, e) in enumerate(offs) if e > ns and s < ne)
+        meta["needle_idx"][k] = [i for i, (s, e) in enumerate(offs) if e > ns and s < ne]
         cs = full.rfind(c); ce = cs + len(c)
         meta["code_idx"][k] = [i for i, (s, e) in enumerate(offs) if e > cs and s < ce and i >= a0]
     return torch.tensor(enc["input_ids"]), a0, meta, None
@@ -219,7 +221,11 @@ NAMES = {"exact": "exact_stream (sanity)", "window": "window int4 (64+960)", "in
          "nested_d": "Nested spectral default", "nested_s": "Nested spectral scaled",
          "plain_d": "Plain-4bit pyramid default", "plain_s": "Plain-4bit pyramid scaled",
          "hier_d": "Hier-Quest default", "hier_s": "Hier-Quest scaled",
-         "nested_sh_d": "Nested FP32-shadow default", "nested_sh_s": "Nested FP32-shadow scaled"}
+         "nested_sh_d": "Nested FP32-shadow default", "nested_sh_s": "Nested FP32-shadow scaled",
+         "nested_nores_d": "Nested meansal, residual dropped", "nested_nores_s": "Nested meansal, residual dropped (scaled)",
+         "nested_unit_d": "Nested meansal, residual weight 1", "nested_unit_s": "Nested meansal, residual weight 1 (scaled)",
+         "hyb_d": "Hybrid: min/max routing + RIF residual", "hyb_s": "Hybrid: min/max routing + RIF residual (scaled)",
+         "hyb_unit_d": "Hybrid: min/max routing + residual weight 1", "hyb_unit_s": "Hybrid: min/max + residual weight 1 (scaled)"}
 GEOM = {"d": GEOM_DEFAULT, "s": GEOM_SCALED}
 cfg = {}
 
@@ -243,6 +249,10 @@ def make(name, Kh, Vh):
     if name == "int4": return Int4Full(Kh, Vh)
     k = name[-1]
     if name.startswith("nested_sh"): return NestedRIF(Kh, Vh, topk=16, store="shadow", **GEOM[k])
+    if name.startswith("nested_nores"): return NestedRIF(Kh, Vh, topk=16, residual="drop", **GEOM[k])
+    if name.startswith("nested_unit"): return NestedRIF(Kh, Vh, topk=16, residual="unit", **GEOM[k])
+    if name.startswith("hyb_unit"): return NestedRIF(Kh, Vh, topk=16, route="minmax", residual="unit", **GEOM[k])
+    if name.startswith("hyb"): return NestedRIF(Kh, Vh, topk=16, route="minmax", **GEOM[k])
     if name.startswith("quest"): return QuestInt4(Kh, Vh, sink=64, **cfg["quest_" + k])
     if name.startswith("nested"): return NestedRIF(Kh, Vh, topk=16, **GEOM[k])
     if name.startswith("plain"): return NestedRIF(Kh, Vh, topk=16, store="plain", **{**GEOM[k], "recent": cfg["plain_" + k]})
@@ -251,7 +261,88 @@ def make(name, Kh, Vh):
 
 
 # ------------------------------------------------------------------ one pass (one window / prompt)
-def run_pass(ids, a0, names):
+DIAG, CUR_T, THR = [], [0], float(os.environ.get("DIAG_THR", "0.10"))
+DUMP_PATH, DUMP, CUR_W = os.environ.get("DUMP_PATH"), {}, [0]
+
+
+def region_of(pos, bounds):
+    lo3, hi3, rec_lo = bounds
+    return "head" if pos < lo3 else ("tier3(128-tok blocks)" if pos < hi3 else ("tier2(16-tok blocks)" if pos < rec_lo else "recent"))
+
+
+def diag_layer(l, qs, ks_, vs_, Kpre, Vpre, methods, names, meta, a0, s0):
+    """Open-loop routing diagnostic on the EXACT stream's queries that predict the answer's code tokens.
+    For retrieval-relevant (head, query) pairs (exact attention puts >= THR of its mass on the needle tokens): did each
+    router's promoted-block set + always-visible window contain the needle tokens (hit / mass-weighted recall), how far is each
+    method's attention output from exact (cosine / relative L2), and which share of the softmax mass sits on the coarse residual."""
+    Tp = Kpre.shape[0]
+    ref = next((methods[0][i] for i in range(len(names)) if isinstance(methods[0][i], NestedRIF)), None)
+    for g in range(H):
+        for key, cidx in meta["code_idx"].items():
+            npos = torch.tensor(meta["needle_idx"][key], device=DEV)
+            region = region_of(int(npos[0]), ref.bounds) if ref is not None else "?"
+            for a in cidx:
+                i = a - 1 - s0
+                if i < 0:
+                    continue
+                q4 = qs[i, g * G:(g + 1) * G]
+                Kall, Vall = torch.cat([Kpre[:, g], ks_[:i + 1, g]]), torch.cat([Vpre[:, g], vs_[:i + 1, g]])
+                p = ((q4 @ Kall.T) * SC).softmax(-1)
+                nm = p[:, npos].sum(-1)
+                if float(nm.mean()) < THR:
+                    continue
+                o_ex = p @ Vall
+                if DUMP_PATH:                                    # save real (Q, K) of retrieval head-query pairs for offline router experiments
+                    d = DUMP.setdefault((CUR_W[0], l, g), dict(K=Kpre[:, g].cpu(), pairs=[]))
+                    d["pairs"].append(dict(q4=q4.cpu(), npos=npos.cpu(), key=key, i=int(i), nmass=float(nm.mean())))
+                for mi, n in enumerate(names):
+                    m = methods[g][mi]
+                    if n == "exact":
+                        continue
+                    rec = dict(T=CUR_T[0], name=n, region=region, layer=l, nmass=float(nm.mean()))
+                    if hasattr(m, "positions_for"):
+                        pos, win = m.positions_for(q4)
+                        sel = torch.zeros(Tp, dtype=torch.bool, device=DEV)
+                        sel[pos] = True; sel[win] = True
+                        rec["hit"] = float(sel[npos].any())
+                        rec["mass_rec"] = float(p[:, npos][:, sel[npos]].sum() / nm.sum())
+                        rec["exact_unsel"] = float(p[:, :Tp][:, ~sel].sum(-1).mean())
+                    o, _ = m.attend(q4, ks_[:i + 1, g], vs_[:i + 1, g])
+                    rec["cos"] = float(F.cosine_similarity(o, o_ex, dim=-1).mean())
+                    rec["rel"] = float(((o - o_ex).norm(dim=-1) / o_ex.norm(dim=-1)).mean())
+                    if getattr(m, "last_stats", None):
+                        rec["resid"] = m.last_stats["residual_share"]
+                    DIAG.append(rec)
+
+
+def summarize_diag(T):
+    out, rows = [], [r for r in DIAG if r["T"] == T]
+    for region in sorted({r["region"] for r in rows}) + ["ALL"]:
+        for n in dict.fromkeys(r["name"] for r in rows):
+            rs = [r for r in rows if r["name"] == n and (region == "ALL" or r["region"] == region)]
+            if not rs:
+                continue
+            mean = lambda k, w=None: (sum(r[k] * (r["nmass"] if w else 1) for r in rs if k in r) / max(1e-9, sum((r["nmass"] if w else 1) for r in rs if k in r))) if any(k in r for r in rs) else None
+            out.append(dict(region=region, method=n, pairs=len(rs), hit=mean("hit"), mass_recall=mean("mass_rec", 1), cos=mean("cos"), rel=mean("rel"),
+                            resid_share=mean("resid"), exact_unsel_mass=mean("exact_unsel")))
+    return out
+
+
+def print_diag(T):
+    rows = summarize_diag(T)
+    if not rows:
+        print(f"[diag T={T}] no retrieval-relevant (head, query) pairs found"); return rows
+    print(f"\n[routing diagnostic T={T}] retrieval-relevant (head,query) pairs = exact attention puts >= {THR:.0%} of its mass on the needle tokens; "
+          f"hit = needle block promoted (or in window); mass-recall = share of the needle's exact attention mass that is in promoted/window tokens;\n"
+          f"cos/rel = attention output vs exact; resid = softmax mass on coarse residual summaries (exact mass on tokens outside promoted+window shown as 'unsel')")
+    print(f"{'needle region':<24} {'method':<46} {'pairs':>6} {'hit':>6} {'mass-rec':>9} {'cos':>7} {'relL2':>7} {'resid':>7} {'unsel':>7}")
+    f = lambda v: "   -  " if v is None else f"{v:6.3f}"
+    for r in rows:
+        print(f"{r['region']:<24} {NAMES.get(r['method'], r['method']):<46} {r['pairs']:>6} {f(r['hit'])} {f(r['mass_recall'])}  {f(r['cos'])} {f(r['rel'])} {f(r['resid_share'])} {f(r['exact_unsel_mass'])}")
+    return rows
+
+
+def run_pass(ids, a0, names, meta=None):
     T, s0 = len(ids), a0 - 1
     Mst, Tp = T - a0, s0
     cos, sin = rope_tables(T)
@@ -285,6 +376,11 @@ def run_pass(ids, a0, names):
                 if l == 0 and g == 0 and any(n not in ("exact", "window", "int4") for n in names):
                     build_cfg(Kpre[:, 0], Vpre[:, 0])
                 methods.append([make(n, Kpre[:, g], Vpre[:, g]) for n in names])
+            if args.diag:
+                for g in range(H):
+                    for m_ in methods[g]:
+                        if hasattr(m_, "collect"):
+                            m_.collect = True
             for si in range(NS):
                 gpu_state[si] += sum(methods[g][si].gpu_bytes() for g in range(H))
                 gpu_buf[si] = max(gpu_buf[si], sum(methods[g][si].buffer_bytes() for g in range(H)))
@@ -294,6 +390,8 @@ def run_pass(ids, a0, names):
             for si in range(NS):
                 h = h_st[si]
                 qs, ks_, vs_ = qkv(rms(h, Wf["ln1"], S["eps"]), Wf, Mst, cs_, sn_)
+                if args.diag and names[si] == "exact" and meta is not None:
+                    diag_layer(l, qs, ks_, vs_, Kpre, Vpre, methods, names, meta, a0, s0)
                 out = torch.empty(Mst, QH, D, device=DEV)
                 ta = time.perf_counter()
                 for i in range(Mst):
@@ -327,6 +425,8 @@ if args.sanity_prompt:
     raise SystemExit
 
 names = args.methods.split(",")
+if args.diag:
+    assert args.task == "needle" and "exact" in names, "--diag needs --task needle and method 'exact'"
 results = []
 for T in args.lengths:
     acc = {n: dict(nll=[], dnll=[], kl=[], agree=[], cacc=[], first=[], cos=[], by_depth={}) for n in names}
@@ -336,8 +436,11 @@ for T in args.lengths:
         Tn = len(ids)
         targets = ids[a0:Tn].to(DEV)
         print(f"\n=== {args.model} | {args.task} | T={Tn} | window {w + 1}/{args.windows} | scored/answer tokens {Tn - a0} ===", flush=True)
-        logits, info = run_pass(ids, a0, names)
+        CUR_T[0], CUR_W[0] = T, w
+        logits, info = run_pass(ids, a0, names, meta)
         last = info
+        if DUMP_PATH:                                    # per-prompt dump: nothing is lost if the run is interrupted
+            torch.save(DUMP, DUMP_PATH)
         base_lp = logits[0].log_softmax(-1)
         bpred = base_lp.argmax(-1)
         bnll = -base_lp.gather(-1, targets[:, None]).squeeze(-1)
@@ -411,5 +514,10 @@ for T in args.lengths:
     print("packed 4-bit per token per kv head (K+V): 160 B (64 data + 8 scale + 8 zero per tensor) = 31.2% of fp16", flush=True)
     print(f"exact prefill of the full sequence, all {L} layers (last window): {last['t_prefill']:.1f} s | peak GPU memory allocated: {last['peak_vram']:.0f} MiB", flush=True)
     results.append(dict(T=T, rows=out_rows, fp16_mib=fp16, matched={k: v for k, v in cfg.items()}, t_prefill_s=last["t_prefill"], peak_vram_mib=last["peak_vram"], windows=args.windows))
+    if args.diag:
+        results[-1]["diag"] = print_diag(T)
 if args.out:
     json.dump(dict(model=args.model, task=args.task, args=vars(args), results=results), open(args.out, "w"), indent=1, default=str)
+if DUMP_PATH:
+    torch.save(DUMP, DUMP_PATH)
+    print(f"dumped {sum(len(v['pairs']) for v in DUMP.values())} retrieval pairs over {len(DUMP)} (prompt, layer, head) -> {DUMP_PATH}", flush=True)
