@@ -89,6 +89,8 @@ RESULTS_B2.md, results_b2_3tier.md   result tables;  results/   raw per-run reco
 
 ## Reproduce
 
+Requirements: Python 3.9+, `pip install -r requirements.txt`. The CPU tests need no GPU, no downloads and no tokens (a tiny random Qwen3 and random keys; if a real-key dump is absent the parity test falls back to random keys). The GPU runs need a CUDA GPU with >=24 GB (Qwen3-4B bf16 + 64k dense prefill) and downloads the model (~8 GB), wikitext-2 and LongBench-Qasper. The cloud runner needs *your own* Hugging Face write token and prepaid credit; `deploy_b2.py` is a dry run unless you pass `--go` and has a hard wall-clock/cost cap. The `git` field inside the result records is the commit of the temporary Space that ran them, not of this repository; the code that ran on the GPU is byte-identical to `b2_closed_loop/` here (the first pass ran before the `b2_3tier` additions, which do not change the baseline paths; the tests check this).
+
 ```bash
 pip install -r requirements.txt
 cd b2_closed_loop

@@ -1,6 +1,6 @@
 # b2_3tier results
 
-`results_3tier/results_b2.jsonl`: 60 records (60 scored, 0 errors). Model `Qwen/Qwen3-4B-Instruct-2507` on `NVIDIA L4`, git `87e41dc`, greedy decoding, closed loop.
+`results/tier3/results_b2.jsonl`: 60 records (60 scored, 0 errors). Model `Qwen/Qwen3-4B-Instruct-2507` on `NVIDIA L4`, git `87e41dc`, greedy decoding, closed loop.
 
 Policies: `dense` full GPU KV | `b2-k16` baseline B2 (every selected block crosses PCIe each step) | `b2_3tier-kK-cC-bypN`: same B2 selection, plus a GPU LRU cache of C exact blocks per (layer, KV head) so only cache misses cross PCIe, plus dense pass-through when prompt+generation <= N tokens.
 
