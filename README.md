@@ -21,6 +21,9 @@ Because selection never touches the stored values, the cache and the bypass are 
 
 Why a spectral index: in the open-loop CPU study on real Qwen3-8B retrieval heads, contiguous multi-token needles add up coherently in the low-pass matched filter, which ranked the needle block far better than a per-block mean (the earlier router) and used about half the metadata of Quest's min/max at 32-token pages. Known weakness: it is a low-pass filter, so isolated single-token features are weak (see limitations).
 
+![B2 3-Tier Adaptive KV Cache Architecture](docs/b2_3tier_architecture.jpg)
+*Implemented 3-tier B2 routing flow for Qwen3-4B (36 layers, 8 KV heads, D=128, 128-token blocks): short prompts (`<= 32,768` tokens) bypass directly to dense GPU attention; longer prompts route via the GPU spectral index and fetch only cache-miss exact blocks from pinned host RAM.*
+
 ## Results (Qwen3-4B-Instruct-2507, L4 24 GB, greedy, closed loop)
 
 Full tables with standard errors: [RESULTS_B2.md](RESULTS_B2.md) (first pass: 373 runs) and [results_b2_3tier.md](results_b2_3tier.md) (3-tier ablation).
@@ -67,6 +70,12 @@ Reading: B2 matches dense on span and short needles to 64k and beats Quest and t
 * Needle-block "coverage" metrics are diagnostics; they do not prove the model used a block (any-head coverage barely changed between K=16 and K=64 while accuracy changed a lot).
 * `peak decode` VRAM in the result files is inflated for routed policies because the harness keeps the dense prefill cache alive to share one prefill across policies; use "GPU store".
 
+## Future hardware concept (FPGA / AI SoC — not implemented)
+
+The diagram below illustrates a conceptual dedicated-hardware mapping of B2 (replacing the host PCIe bottleneck with a direct high-bandwidth DDR/LPDDR bus and hardware iFFT/DMA units). **This is a design concept only — not implemented and not measured.** All benchmark numbers in this repository come from the PyTorch GPU + pinned host-RAM software prototype above.
+
+![B2 Spectral KV-Routing — FPGA & AI SoC Concept](docs/b2_fpga_soc_concept.jpg)
+
 ## Background: what did not work (history, not in this repo)
 
 An earlier design (a 3-tier "nested RIF" of per-block spectral/mean summaries with host-RAM 4-bit blocks) was evaluated on Qwen3-4B up to 262k tokens. Its spectral encoding gave no accuracy benefit over a plain 4-bit pyramid, and needle retrieval collapsed past 32k (78%/59% at 32k/64k) because the mean/salient-key block router missed the needle block (router hit rate 0.43 at 32k, 0.26 at 64k, vs 0.96/0.89 for Quest min/max). B2 replaces that router. The old code and results remain in git history (commit `4c5bd73` and earlier).
@@ -85,6 +94,7 @@ b2_closed_loop/
   space_b2.py, deploy_b2.py   private Hugging Face Space runner (dry run by default, cost caps, auto-pause)
   test_b2.py, test_b2_3tier.py, reference_router.py   CPU checks (23 tests)
 RESULTS_B2.md, results_b2_3tier.md   result tables;  results/   raw per-run records (JSONL / CSV)
+docs/                                architecture & hardware-concept diagrams
 ```
 
 ## Reproduce
